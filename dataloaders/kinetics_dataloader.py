@@ -1,5 +1,7 @@
 import os
 import glob
+import json
+from pathlib import Path
 import torch
 import pandas as pd
 from torch.utils.data import Dataset, DataLoader
@@ -13,17 +15,33 @@ import decord
 
 
 def sample_frame_indices(total_frames: int, num_frames: int = 8) -> list:
-    """Uniformly sample frame indices across total video length."""
+    """Return exactly num_frames ordered indices, repeating for short videos."""
+    if num_frames <= 0:
+        raise ValueError("num_frames must be positive")
     if total_frames <= 0:
         return []
-    if total_frames <= num_frames:
-        return list(range(total_frames))
-    
-    interval = total_frames / float(num_frames)
-    return [int(i * interval) for i in range(num_frames)]
+    return [i * total_frames // num_frames for i in range(num_frames)]
 
 
-def load_video_frames(video_path: str, num_frames: int = 16) -> torch.Tensor:
+def ensure_frame_count(frames, num_frames=16):
+    """Normalize decoded frames once, before separating context and targets.
+
+    Preserve existing temporal positions when padding a short decode: append
+    copies of its final frame. Empty decodes cannot provide valid supervision.
+    """
+    if num_frames <= 0:
+        raise ValueError("num_frames must be positive")
+    frames = list(frames)
+    if not frames:
+        raise ValueError("Cannot sample frames from an empty video decode")
+    if len(frames) < num_frames:
+        return frames + [frames[-1]] * (num_frames - len(frames))
+    if len(frames) > num_frames:
+        return [frames[i] for i in sample_frame_indices(len(frames), num_frames)]
+    return frames
+
+
+def load_video_frames(video_path: str, num_frames: int = 16) -> list:
     vr = decord.VideoReader(
         video_path, 
         ctx=decord.cpu(0), 
@@ -42,7 +60,10 @@ def load_video_frames(video_path: str, num_frames: int = 16) -> torch.Tensor:
     # Extract batch of frames -> Returns Tensor of shape [16, H, W, C]
     video_tensor = vr.get_batch(indices).asnumpy()
     pil_frames_list = [Image.fromarray(frame) for frame in video_tensor]
-    return pil_frames_list
+    try:
+        return ensure_frame_count(pil_frames_list, num_frames)
+    except ValueError as exc:
+        raise ValueError(f"Invalid decoded frames for {video_path}: {exc}") from exc
 
 def load_corrupted_list(file_path: str = "corrupted_videos.json") -> list:
     """Loads the corrupted video paths list from the saved file."""
@@ -74,7 +95,8 @@ class KineticsCSVDataset(Dataset):
         self.num_frames = num_frames
         self.transform = transform
 
-        self.corrupt_list = list(load_corrupted_list("./../training/corrupted_videos.txt"))
+        corrupt_path = Path(__file__).resolve().parents[1] / "training" / "corrupted_videos.txt"
+        self.corrupt_list = set(load_corrupted_list(str(corrupt_path))) if corrupt_path.exists() else set()
 
         # 1. Read train.csv
         df = pd.read_csv(self.csv_path)

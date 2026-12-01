@@ -4,6 +4,7 @@ import numpy as np
 from datasets import load_dataset
 from decord import VideoReader, cpu
 import random
+from PIL import Image
 
 class VideoContrastiveDataset(Dataset):
     def __init__(self, data_path):
@@ -43,7 +44,8 @@ class VideoContrastiveDataset(Dataset):
             
         # Standard uniform sampling across the remaining window
         indices = np.linspace(start_idx, total_frames - 1 - offset, num_frames, dtype=int)
-        return video_tensor[indices]
+        video_tensor = video_tensor[indices]
+        return [Image.fromarray(item) for item in video_tensor]
 
     @staticmethod
     def __choose_one(num):

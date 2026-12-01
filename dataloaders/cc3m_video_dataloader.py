@@ -79,7 +79,8 @@ class CC3MPatchHFDataset(VideoContrastiveDataset):
                 patches.append(np.array(patch_resized))
 
         # Shape: [10, 224, 224, 3]
-        video_sequence = np.stack([main_np] + patches, axis=0)
+        video_sequence = [main_np] + patches
+        video_sequence = [Image.fromarray(item) for item in video_sequence]
         return video_sequence
 
     @staticmethod

@@ -1,16 +1,11 @@
-export OUTPUT_DIR="/work/YamadaU/asarkar/agent2vec_outputs/"
-export CACHE_DIR="/work/YamadaU/asarkar/agent2vec_outputs/weights"
-
-accelerate launch /work/YamadaU/asarkar/Agent2Vec/training/train_agent_sft.py \
-    --output_dir=$OUTPUT_DIR \
-    --train_batch_size=16 \
-    --gradient_accumulation_steps=2 \
-    --learning_rate=5e-5 \
-    --max_grad_norm=1.0 \
-    --mixed_precision="bf16" \
-    --lr_scheduler="cosine" \
-    --lr_warmup_steps=500 \
-    --max_train_steps=5000 \
-    --checkpointing_steps=1000 \
-    --resume_from_checkpoint=$OUTPUT_DIR \
-    --cache_dir=$CACHE_DIR
+accelerate launch --multi_gpu --num_processes 4 \
+  /work/YamadaU/asarkar/Agent2Vec/training/train_vla_decoder.py \
+  --dataset domino \
+  --domino-root /bucket/YamadaU/asarkar/DOMINO \
+  --caption-pool seen \
+  --output-dir /work/YamadaU/asarkar/agent2vec_outputs/domino_future \
+  --batch-size 4 \
+  --gradient-accumulation-steps 4 \
+  --mixed-precision bf16 \
+  --resume /work/YamadaU/asarkar/agent2vec_outputs/kinetics_future/checkpoint-10000 \
+  --additional-steps 10000

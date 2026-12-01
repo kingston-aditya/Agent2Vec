@@ -8,6 +8,12 @@ from accelerate import Accelerator, DataLoaderConfiguration
 from accelerate.logging import get_logger
 from accelerate.utils import DistributedDataParallelKwargs
 
+import math
+import os
+os.environ["TOKENIZERS_PARALLELISM"] = "true"
+from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
+from qwen_vl_utils import process_vision_info
+
 import shutil
 from pathlib import Path
 
@@ -19,10 +25,10 @@ from transformers import (
     get_scheduler       
 )
 import logging
-import os
 import math
 from tqdm import tqdm
 import argparse
+import math
 
 logger = get_logger(__name__)
 
@@ -51,109 +57,85 @@ class ForkedPdb(pdb_original.Pdb):
             pdb_original.Pdb.interaction(self, *args, **kwargs)
         finally:
             sys.stdin = _stdin
+            
+
+class AttentionPooling(nn.Module):
+    """
+    Attention Pooling layer to collapse variable/fixed sequence tokens 
+    into a single dense vector representation.
+    """
+    def __init__(self, embed_dim, num_heads=8):
+        super().__init__()
+        self.embed_dim = embed_dim
+        self.query = nn.Parameter(torch.randn(1, 1, embed_dim) * 0.02)
+        self.attn = nn.MultiheadAttention(embed_dim=embed_dim, num_heads=num_heads, batch_first=True)
+        self.ln = nn.LayerNorm(embed_dim)
+
+    def forward(self, x):
+        # x: [B, num_tokens, embed_dim]
+        batch_size = x.size(0)
+        q = self.query.expand(batch_size, -1, -1) # [B, 1, embed_dim]
+        
+        # Cross-attention: Query attends over sequence x
+        attn_out, _ = self.attn(query=q, key=x, value=x) # [B, 1, embed_dim]
+        pooled = self.ln(attn_out.squeeze(1)) # [B, embed_dim]
+        return pooled
 
 
 class JointEmbeddingAlignmentNetwork(nn.Module):
-    def __init__(self, vjepa_model, llava_model, v_jepa_dim=1024, llava_dim=896, num_layers=4, nhead=8, dim_feedforward=2048):
+    def __init__(
+        self, 
+        qwen_vl_model, 
+        num_soft_tokens=64, 
+        hidden_dim=2048, # Qwen-2B hidden dimension
+        embed_dim=768,   # Contrastive representation dimension
+        num_fusion_layers=2,
+        nhead=8
+    ):
         super().__init__()
+        self.qwen_model = qwen_vl_model
+        self.hidden_dim = hidden_dim
 
-        self.vjepa_model = vjepa_model
-        self.llava_model = llava_model
+        # Freeze base Qwen-VL model weights (train soft tokens & heads only)
+        for param in self.qwen_model.parameters():
+            param.requires_grad = False
 
-        self.cls_token = nn.Parameter(torch.zeros(1, 1, v_jepa_dim))
-        nn.init.trunc_normal_(self.cls_token, std=0.02)
-        
-        # 2-Layer MLP Projection for LLaVA-OV (896 -> 1024)
-        self.llava_projector = nn.Sequential(
-            nn.Linear(llava_dim, v_jepa_dim),
-            nn.GELU(),
-            nn.Linear(v_jepa_dim, v_jepa_dim)
-        )
-        
-        # N Self-Attention Layers
+        self.qwen_model.eval()
+
+        # 2. Post-LLM Self-Attention Network (Transformer Encoder)
         encoder_layer = nn.TransformerEncoderLayer(
-            d_model=v_jepa_dim,
+            d_model=hidden_dim,
             nhead=nhead,
-            dim_feedforward=dim_feedforward,
+            dim_feedforward=hidden_dim * 2,
+            dropout=0.1,
             activation='gelu',
-            batch_first=True
+            batch_first=True,
         )
-        self.transformer_encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
-        
-        # Initialize projections safely
-        self.apply(self._init_weights)
+        self.fusion_transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_fusion_layers)
 
-    def _init_weights(self, module):
-        if isinstance(module, nn.Linear):
-            nn.init.trunc_normal_(module.weight, std=0.02)
-            if module.bias is not None:
-                nn.init.constant_(module.bias, 0)
-
-    def forward(self, vjepa_inputs, llava_inputs):
-        with torch.no_grad():
-            # llava outputs
-            llava_outputs = self.llava_model(
-                    input_ids=llava_inputs.input_ids,
-                    attention_mask=llava_inputs.attention_mask,
-                    output_hidden_states=True,
-                    return_dict=True
-                )
-            llava_feats = llava_outputs.hidden_states[-1]
-
-            # jepa outputs
-            if vjepa_inputs is not None:
-                v_jepa_feats = self.vjepa_model(**vjepa_inputs).last_hidden_state
-            else:
-                v_jepa_feats = None
-
-        projected_llava = self.llava_projector(llava_feats)
-        
-        # Concatenate tokens sequence-wise
-        combined_tokens = torch.cat([v_jepa_feats, projected_llava], dim=1) if v_jepa_feats is not None else projected_llava
-
-        # generate one cls token
-        batch_size = combined_tokens.size(0)
-
-        cls = self.cls_token.expand(batch_size, -1, -1)
-        combined_tokens = torch.cat([cls, combined_tokens], dim=1)
-
-        # get attention mask
-        text_mask = ~llava_inputs.attention_mask.bool()
-
-        if v_jepa_feats is None:
-            padding_mask = text_mask
-        else:
-            image_mask = torch.zeros(
-                v_jepa_feats.shape[0],
-                v_jepa_feats.shape[1],
-                dtype=torch.bool,
-                device=v_jepa_feats.device
-            )
-            
-            padding_mask = torch.cat(
-                [image_mask, text_mask],
-                dim=1
-            )
-
-        cls_mask = torch.zeros(
-            padding_mask.size(0),
-            1,
-            dtype=torch.bool,
-            device=padding_mask.device
+        self.projection_layer = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+            nn.LayerNorm(hidden_dim),
+            nn.Linear(hidden_dim, embed_dim)
         )
 
-        padding_mask = torch.cat(
-            [cls_mask, padding_mask],
-            dim=1
+    def forward(self, **inputs):
+        outputs = self.qwen_model(
+            **inputs,
+            output_hidden_states=True,
+            return_dict=True,
         )
-        
-        # Pass through attention layers
-        transformed_tokens = self.transformer_encoder(combined_tokens, src_key_padding_mask=padding_mask)
+        llm_hidden_states = outputs.hidden_states[-1]
 
-        # STABILITY FIX: Use index 0 (or mean pooling) rather than -1 to avoid padding artifacts
-        fused_representations = transformed_tokens[:, 0, :]
+        # 4. Pass through Fusion Transformer & Attention Pooling
+        fused_states = self.fusion_transformer(llm_hidden_states)
+
+        pooled_feat = fused_states.mean(dim=1)
+
+        projected_feat = self.projection_layer(pooled_feat)
         
-        return fused_representations
+        return F.normalize(projected_feat, dim=-1)
 
     @staticmethod
     def gather_embeddings_with_grad(tensor: torch.Tensor) -> torch.Tensor:
@@ -163,7 +145,10 @@ class JointEmbeddingAlignmentNetwork(nn.Module):
         gathered_tensors = dist_nn.all_gather(tensor)
         return torch.cat(gathered_tensors, dim=0)
 
-    def compute_infonce_loss(self, query_embeds, target_embeds, temp=0.07, max_logit=50.0):
+    def compute_infonce_loss(self, query_embeds, target_embeds, max_logit=50, temp=0.07):
+        q_32 = query_embeds.float()
+        t_32 = target_embeds.float()
+
         # 1. Cast to FP32 immediately for numerical stability
         query_32 = query_embeds.float()
         target_32 = target_embeds.float()
@@ -180,7 +165,7 @@ class JointEmbeddingAlignmentNetwork(nn.Module):
         similarity_matrix = torch.matmul(q_norm, t_norm.T) / temp
 
         # 5. Logit clamping to prevent exponential explosion in Softmax
-        similarity_matrix = torch.clamp(similarity_matrix, min=-max_logit, max=max_logit)
+        similarity_matrix = torch.clamp(similarity_matrix, min=-50, max=50)
 
         device = query_embeds.device
         
@@ -284,7 +269,7 @@ def parse_args(input_args=None):
     parser.add_argument("--optimizer", type=str, default="AdamW", help="Optimizer type.")
     parser.add_argument("--adam_beta1", type=float, default=0.9, help="Beta1 for Adam/Prodigy optimizers.")
     parser.add_argument("--adam_beta2", type=float, default=0.999, help="Beta2 for Adam/Prodigy optimizers.")
-    parser.add_argument("--adam_weight_decay", type=float, default=1e-4, help="Weight decay for UNet parameters.")
+    parser.add_argument("--adam_weight_decay", type=float, default=1e-2, help="Weight decay for UNet parameters.")
     parser.add_argument("--adam_epsilon", type=float, default=1e-8, help="Epsilon for Adam/Prodigy optimizers.")
     parser.add_argument("--max_grad_norm", type=float, default=1.0, help="Maximum gradient norm.")
     parser.add_argument("--logging_dir", type=str, default="logs", help="TensorBoard log directory.")
@@ -315,37 +300,30 @@ def main(args):
     )
     logger.info(f"Total number of processing nodes/GPUs detected: {accelerator.num_processes}")
     
-    # distribute Jepa on different devices
-    vjepa_processor = AutoVideoProcessor.from_pretrained("facebook/vjepa2-vitl-fpc64-256")
-    vjepa_model = AutoModel.from_pretrained("facebook/vjepa2-vitl-fpc64-256", torch_dtype=torch.float16, cache_dir=args.cache_dir)
-    
-    llava_processor = AutoProcessor.from_pretrained("llava-hf/llava-onevision-qwen2-0.5b-ov-hf")
-    llava_model = LlavaOnevisionForConditionalGeneration.from_pretrained(
-        "llava-hf/llava-onevision-qwen2-0.5b-ov-hf", 
-        torch_dtype=torch.bfloat16,
+    # distribute Qwen on different devices
+    qwen_model = Qwen3VLForConditionalGeneration.from_pretrained(
+        "Qwen/Qwen3-VL-2B-Instruct",
+        dtype=torch.float16,
+        attn_implementation="sdpa",
         cache_dir=args.cache_dir
     )
-    logger.info("loaded Vjepa and LLava")
+    processor = AutoProcessor.from_pretrained("Qwen/Qwen3-VL-2B-Instruct")
+    logger.info("loaded Qwen3 VL")
 
     # distribute model on different devices
-    model = JointEmbeddingAlignmentNetwork(vjepa_model, llava_model, v_jepa_dim=vjepa_model.config.hidden_size, llava_dim=llava_model.config.text_config.hidden_size, num_layers=4)
+    model = JointEmbeddingAlignmentNetwork(qwen_model, num_fusion_layers=2)
     model.to(accelerator.device)
 
     model.requires_grad_(True)
-    model.vjepa_model.requires_grad_(False)
-    model.llava_model.requires_grad_(False)
+    model.qwen_model.requires_grad_(False)
 
     # load the dataset
-    data_path = "/bucket/YamadaU/asarkar/CC3M/"
-    dataset = CC3MPatchHFDataset(data_path=data_path)
+    dataset = CC3MPatchHFDataset(data_path = "/bucket/YamadaU/asarkar/CC3M/")
     #root = "/nfshomes/asarkar6/trinity/small_video_dst/"
     #data_path = {"root": root, "video": os.path.join(root, "videos.txt"), "captions": os.path.join(root, "captions.txt")}
     #dataset = VideoCaptionDataset(data_path=data_path)
 
     collate_fn = dataset.collate_fn
-
-    #dataset = ConcatDataset([dataset] * int(10e7))
-
     dataloader = DataLoader(dataset, batch_size=args.train_batch_size, shuffle=True, collate_fn=collate_fn, drop_last=True)
     
     optimizer = torch.optim.AdamW(
@@ -424,36 +402,103 @@ def main(args):
         disable=not accelerator.is_local_main_process,
     )
 
+    total_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"Total Trainable Parameters: {total_trainable:,}")
+
     for epoch in range(first_epoch, args.num_train_epochs):
         for step, batch in enumerate(dataloader):
             with accelerator.accumulate(model):
                 # get the entities from batch
-                videos_query = batch["video_pos"] 
-                prompts_query = batch["prompts"]
+                videos = batch["video_pos"] 
+                questions = batch["prompts"]
 
-                prompts_target = batch["prompts_neg"]
+                answers = batch["prompts_neg"]
 
-                # get inputs from v_jepa
-                vjepa_inputs = vjepa_processor(videos_query, return_tensors="pt").to(accelerator.device)
+                # get outputs for multimodal inputs from vlm.
+                messages = []
+                for _, (video, question) in enumerate(zip(videos, questions)):
+                    messages.append([{
+                        "role":"user",
+                        "content":[
+                            {
+                                "type": "video",
+                                "video": video,
+                                "max_frames": 8,
+                                "sample_fps": 1.0
+                            },
+                            {
+                                "type":"text",
+                                "text":f"Instruction: {question}."
+                            }
+                        ]
+                    }])
+                text = [processor.apply_chat_template(msg, tokenize=False, add_generation_prompt=True,) for msg in messages]
+                image_inputs, video_inputs, video_kwargs = process_vision_info(
+                    messages,
+                    return_video_kwargs=True,
+                    image_patch_size= 16,
+                    return_video_metadata=True
+                )
 
-                # get inputs from llava-ov for query
-                formatted_prompts = []
-                for text_prompt in prompts_query:
-                    conversation = [{"role": "user", "content": [{"type": "text", "text": text_prompt}]}]
-                    prompt_formatted = llava_processor.apply_chat_template(conversation, add_generation_prompt=True)
-                    formatted_prompts.append(prompt_formatted)
-                llava_inputs = llava_processor(text=formatted_prompts, padding=True, return_tensors="pt").to(accelerator.device)
+                if video_inputs is not None:
+                    video_inputs, video_metadatas = zip(*video_inputs)
+                    video_inputs, video_metadatas = list(video_inputs), list(video_metadatas)
+                else:
+                    video_metadatas = None
 
-                # get inputs from llava-ov for target
-                formatted_prompts = []
-                for text_prompt in prompts_target:
-                    conversation = [{"role": "user", "content": [{"type": "text", "text": text_prompt}]}]
-                    prompt_formatted = llava_processor.apply_chat_template(conversation, add_generation_prompt=True)
-                    formatted_prompts.append(prompt_formatted)
-                llava_inputs = llava_processor(text=formatted_prompts, padding=True, return_tensors="pt").to(accelerator.device)
+                mm_inputs = processor(
+                    text=text,
+                    images=image_inputs,
+                    videos=video_inputs,
+                    video_metadata=video_metadatas,
+                    **video_kwargs,
+                    do_resize=False,
+                    padding=True,
+                    return_tensors="pt"
+                )
+                mm_inputs = mm_inputs.to(accelerator.device)
+
+                # get outputs for language inputs from vlm.
+                messages = []
+                for _, answer in enumerate(answers):
+                    messages.append([{
+                        "role":"user",
+                        "content":[
+                            {
+                                "type":"text",
+                                "text":f"Video shows {answer}."
+                            }
+                        ]
+                    }])
+                text = [processor.apply_chat_template(msg, tokenize=False, add_generation_prompt=True,) for msg in messages]
+                image_inputs, video_inputs, video_kwargs = process_vision_info(
+                    messages,
+                    return_video_kwargs=True,
+                    image_patch_size= 16,
+                    return_video_metadata=True
+                )
+
+                if video_inputs is not None:
+                    video_inputs, video_metadatas = zip(*video_inputs)
+                    video_inputs, video_metadatas = list(video_inputs), list(video_metadatas)
+                else:
+                    video_metadatas = None
+
+                text_inputs = processor(
+                    text=text,
+                    images=image_inputs,
+                    videos=video_inputs,
+                    video_metadata=video_metadatas,
+                    **video_kwargs,
+                    do_resize=False,
+                    padding=True,
+                    return_tensors="pt"
+                )
+                text_inputs = text_inputs.to(accelerator.device)
+
                 
-                query_embeds = model(vjepa_inputs, llava_inputs)
-                target_embeds = model(None, llava_inputs)
+                query_embeds = model(**mm_inputs)
+                target_embeds = model(**text_inputs)
 
                 loss = model.module.compute_infonce_loss(query_embeds, target_embeds)
 
